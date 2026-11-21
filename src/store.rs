@@ -7,6 +7,7 @@ use std::{
 };
 
 use futures_util::{StreamExt, TryStreamExt, stream};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     CancellationToken, Checkpoint, CheckpointWriter, Position, RunError, RunLimits, RunOutcome,
@@ -14,7 +15,7 @@ use crate::{
 };
 
 /// A stored value and the revision to use for its next conditional write.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stored<V> {
     /// Current revision for the next conditional write.
     pub revision: u64,
@@ -23,7 +24,7 @@ pub struct Stored<V> {
 }
 
 /// Failure from a conditional store write.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError<E> {
     /// The value at the key did not match the expected revision or absence.
     #[error("stored revision has changed")]
@@ -54,21 +55,63 @@ pub trait Store<K, V>: Send + Sync {
 }
 
 /// Process-local storage for development, tests and in-process resume.
-/// Records are retained for the lifetime of the store.
+/// Records are retained for the lifetime of the store unless explicitly removed.
+#[derive(Debug)]
 pub struct MemoryStore<K, V> {
     entries: Mutex<HashMap<K, Stored<V>>>,
 }
 
 impl<K, V> Default for MemoryStore<K, V> {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> MemoryStore<K, V> {
+    /// Create an empty in-memory store.
+    pub fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
         }
     }
+
+    /// Return the number of stored records.
+    pub fn len(&self) -> Result<usize, MemoryStoreError> {
+        Ok(self
+            .entries
+            .lock()
+            .map_err(|_| MemoryStoreError::Poisoned)?
+            .len())
+    }
+
+    /// Return `true` when the store contains no records.
+    pub fn is_empty(&self) -> Result<bool, MemoryStoreError> {
+        Ok(self.len()? == 0)
+    }
+
+    /// Remove all records from the store.
+    pub fn clear(&self) -> Result<(), MemoryStoreError> {
+        self.entries
+            .lock()
+            .map_err(|_| MemoryStoreError::Poisoned)?
+            .clear();
+        Ok(())
+    }
+}
+
+impl<K: Eq + Hash, V> MemoryStore<K, V> {
+    /// Remove and return the stored record at `key`, if present.
+    pub fn remove(&self, key: &K) -> Result<Option<Stored<V>>, MemoryStoreError> {
+        Ok(self
+            .entries
+            .lock()
+            .map_err(|_| MemoryStoreError::Poisoned)?
+            .remove(key))
+    }
 }
 
 /// Failure from the in-memory store.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MemoryStoreError {
     /// A panic poisoned the store lock.
     #[error("memory store lock was poisoned")]
@@ -122,7 +165,7 @@ where
 }
 
 /// Failure to load or advance a stored workflow.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StoredRunError<E, C> {
     /// The run key has no checkpoint.
     #[error("checkpoint does not exist")]
@@ -133,6 +176,50 @@ pub enum StoredRunError<E, C> {
     /// The executor could not advance the checkpoint.
     #[error(transparent)]
     Run(#[from] RunError<E, StoreError<C>>),
+}
+
+/// Atomically resume a paused checkpoint at `key` if its revision matches `expected_revision`.
+///
+/// - Returns `Ok(Some(new_revision))` when the checkpoint was paused at `expected_revision`
+///   and the resumed checkpoint was saved;
+/// - Returns `Ok(None)` when the key is missing, not paused, or at a different revision;
+/// - Returns `Err(StoreError::Backend(_))` on storage failure.
+pub async fn resume_stored_with<K, S, D>(
+    store: &D,
+    key: &K,
+    expected_revision: u64,
+    update: impl FnOnce(S) -> S,
+) -> Result<Option<u64>, StoreError<D::Error>>
+where
+    D: Store<K, Checkpoint<S>>,
+{
+    let Some(current) = store.load(key).await.map_err(StoreError::Backend)? else {
+        return Ok(None);
+    };
+    if current.revision != expected_revision || !current.value.is_paused() {
+        return Ok(None);
+    }
+    let resumed = current.value.resume_with(update);
+    match store
+        .compare_and_put(key, Some(expected_revision), &resumed)
+        .await
+    {
+        Ok(rev) => Ok(Some(rev)),
+        Err(StoreError::Conflict) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Atomically resume a paused checkpoint at `key` without modifying its inner state.
+pub async fn resume_stored<K, S, D>(
+    store: &D,
+    key: &K,
+    expected_revision: u64,
+) -> Result<Option<u64>, StoreError<D::Error>>
+where
+    D: Store<K, Checkpoint<S>>,
+{
+    resume_stored_with(store, key, expected_revision, std::convert::identity).await
 }
 
 /// Run an existing checkpoint under a stable run key and commit each step
@@ -240,7 +327,7 @@ where
 }
 
 /// Identity of one item in one batch invocation.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TaskKey {
     /// Stable identity of the enclosing workflow.
     pub run_id: String,
@@ -250,8 +337,23 @@ pub struct TaskKey {
     pub task_id: String,
 }
 
+impl TaskKey {
+    /// Create a new composite batch task key.
+    pub fn new(
+        run_id: impl Into<String>,
+        batch_id: impl Into<String>,
+        task_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            run_id: run_id.into(),
+            batch_id: batch_id.into(),
+            task_id: task_id.into(),
+        }
+    }
+}
+
 /// Failure while looking up, executing, or saving a batch item.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BatchError<E, C> {
     /// An input ID occurs more than once in the batch.
     #[error("duplicate batch task ID: {0}")]

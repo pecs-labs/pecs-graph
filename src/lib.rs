@@ -9,7 +9,7 @@ pub use tokio_util::sync::CancellationToken;
 mod store;
 pub use store::{
     BatchError, MemoryStore, MemoryStoreError, Store, StoreError, Stored, StoredRunError, TaskKey,
-    run_stored, run_stored_batch, run_stored_workflow,
+    resume_stored, resume_stored_with, run_stored, run_stored_batch, run_stored_workflow,
 };
 
 /// The next action available from a checkpoint.
@@ -22,6 +22,41 @@ pub enum Position<S> {
     Paused(S),
     /// The workflow has reached its terminal position.
     Completed,
+}
+
+impl<S> Position<S> {
+    /// Returns `true` when the position is [`Position::Ready`].
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    /// Returns `true` when the position is [`Position::Paused`].
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        matches!(self, Self::Paused(_))
+    }
+
+    /// Returns `true` when the position is [`Position::Completed`].
+    #[inline]
+    pub fn is_completed(&self) -> bool {
+        matches!(self, Self::Completed)
+    }
+
+    /// Returns `true` when the position has settled at [`Position::Paused`] or [`Position::Completed`].
+    #[inline]
+    pub fn is_settled(&self) -> bool {
+        matches!(self, Self::Paused(_) | Self::Completed)
+    }
+
+    /// Returns a reference to the inner state if `Ready` or `Paused`.
+    #[inline]
+    pub fn state(&self) -> Option<&S> {
+        match self {
+            Self::Ready(s) | Self::Paused(s) => Some(s),
+            Self::Completed => None,
+        }
+    }
 }
 
 /// A workflow cursor and its cumulative number of committed steps.
@@ -50,6 +85,36 @@ impl<S> Checkpoint<S> {
         self.completed_steps
     }
 
+    /// Returns `true` when the checkpoint position is [`Position::Ready`].
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.position.is_ready()
+    }
+
+    /// Returns `true` when the checkpoint position is [`Position::Paused`].
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.position.is_paused()
+    }
+
+    /// Returns `true` when the checkpoint position is [`Position::Completed`].
+    #[inline]
+    pub fn is_completed(&self) -> bool {
+        self.position.is_completed()
+    }
+
+    /// Returns `true` when the checkpoint has settled at [`Position::Paused`] or [`Position::Completed`].
+    #[inline]
+    pub fn is_settled(&self) -> bool {
+        self.position.is_settled()
+    }
+
+    /// Returns a reference to the current state if `Ready` or `Paused`.
+    #[inline]
+    pub fn state(&self) -> Option<&S> {
+        self.position.state()
+    }
+
     /// Mark a paused checkpoint ready. A ready or completed checkpoint stays as it is.
     pub fn resume(self) -> Self {
         self.resume_with(std::convert::identity)
@@ -66,7 +131,7 @@ impl<S> Checkpoint<S> {
 }
 
 /// Bounds for an execution segment.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunLimits {
     /// Total committed transitions allowed, including earlier execution segments.
     /// A step can perform any number of application operations, such as model calls.
@@ -74,6 +139,31 @@ pub struct RunLimits {
     /// Time allowed for this invocation, including checkpoint writes. A resumed
     /// invocation receives its own timeout. Futures must yield for interruption.
     pub timeout: Duration,
+}
+
+impl RunLimits {
+    /// Create execution limits with the given `max_steps` (clamped to `>= 1`) and `timeout`.
+    #[inline]
+    pub fn new(max_steps: usize, timeout: Duration) -> Self {
+        Self {
+            max_steps: NonZeroUsize::new(max_steps).unwrap_or(NonZeroUsize::MIN),
+            timeout,
+        }
+    }
+
+    /// Override `max_steps` (clamped to `>= 1`).
+    #[inline]
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.max_steps = NonZeroUsize::new(max_steps).unwrap_or(NonZeroUsize::MIN);
+        self
+    }
+
+    /// Override `timeout`.
+    #[inline]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
 }
 
 impl Default for RunLimits {
@@ -202,7 +292,7 @@ where
 }
 
 /// Failure while advancing a workflow.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RunError<E, C> {
     /// The cancellation token was triggered.
     #[error("workflow was cancelled")]
@@ -219,6 +309,26 @@ pub enum RunError<E, C> {
     /// The checkpoint writer returned an error.
     #[error("checkpoint commit failed: {0}")]
     Commit(C),
+}
+
+impl<E, C> RunError<E, C> {
+    /// Returns `true` when the error is [`RunError::Cancelled`].
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
+    /// Returns `true` when the error is [`RunError::TimedOut`].
+    #[inline]
+    pub fn is_timed_out(&self) -> bool {
+        matches!(self, Self::TimedOut)
+    }
+
+    /// Returns `true` when the error is [`RunError::StepLimitReached`].
+    #[inline]
+    pub fn is_step_limit(&self) -> bool {
+        matches!(self, Self::StepLimitReached)
+    }
 }
 
 /// A workflow error when checkpoints are discarded or infallible.

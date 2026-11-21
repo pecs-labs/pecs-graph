@@ -281,3 +281,55 @@ async fn run_stored_workflow_drives_workflow_against_store() {
     let final_saved = store.load(&key).await.unwrap().unwrap();
     assert_eq!(final_saved.value.completed_steps(), 2);
 }
+
+#[tokio::test]
+async fn checkpoint_predicates_resume_stored_and_memory_store_lifecycle() {
+    use pecs_graph::{TaskKey, resume_stored, resume_stored_with};
+
+    let limits = RunLimits::new(5, Duration::from_secs(2))
+        .with_max_steps(4)
+        .with_timeout(Duration::from_secs(3));
+    assert_eq!(limits.max_steps.get(), 4);
+
+    let store = MemoryStore::new();
+    assert!(store.is_empty().unwrap());
+    let key = "wf-lifecycle";
+    let initial = Checkpoint::new(10u32);
+    assert!(initial.is_ready());
+    assert!(!initial.is_settled());
+    assert_eq!(initial.state(), Some(&10));
+
+    store.compare_and_put(&key, None, &initial).await.unwrap();
+    assert_eq!(store.len().unwrap(), 1);
+
+    let cancel = CancellationToken::new();
+    let outcome = run_stored(&store, &key, limits, &cancel, async |s| {
+        Ok::<_, Infallible>(Position::Paused(s + 5))
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome, RunOutcome::Paused);
+
+    let paused = store.load(&key).await.unwrap().unwrap();
+    assert!(paused.value.is_paused());
+    assert!(paused.value.is_settled());
+
+    // Stale revision returns Ok(None)
+    assert_eq!(resume_stored(&store, &key, 999).await.unwrap(), None);
+    // Matching revision updates state and advances revision
+    let new_rev = resume_stored_with(&store, &key, paused.revision, |v| v * 2)
+        .await
+        .unwrap();
+    assert_eq!(new_rev, Some(paused.revision + 1));
+
+    let loaded = store.load(&key).await.unwrap().unwrap();
+    assert_eq!(loaded.value.state(), Some(&30));
+
+    let removed = store.remove(&key).unwrap();
+    assert!(removed.is_some());
+    assert!(store.is_empty().unwrap());
+
+    let tk = TaskKey::new("r1", "b1", "t1");
+    let json = serde_json::to_string(&tk).unwrap();
+    assert_eq!(serde_json::from_str::<TaskKey>(&json).unwrap(), tk);
+}

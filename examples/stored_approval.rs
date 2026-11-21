@@ -2,7 +2,7 @@ use std::{convert::Infallible, error::Error};
 
 use pecs_graph::{
     CancellationToken, Checkpoint, MemoryStore, Position, RunLimits, RunOutcome, Store, StoreError,
-    run_stored,
+    resume_stored_with, run_stored,
 };
 use serde::{Deserialize, Serialize};
 
@@ -33,29 +33,13 @@ async fn submit_decision<K, D>(
 where
     D: Store<K, Checkpoint<ReviewStep>>,
 {
-    let Some(current) = store.load(run_id).await.map_err(StoreError::Backend)? else {
-        return Ok(false);
-    };
-    if current.revision != expected_revision
-        || !matches!(
-            current.value.position(),
-            Position::Paused(ReviewStep::AwaitDecision)
-        )
-    {
-        return Ok(false);
-    }
-
-    let ready = current
-        .value
-        .resume_with(|_| ReviewStep::ApplyDecision(approved));
-    match store
-        .compare_and_put(run_id, Some(expected_revision), &ready)
-        .await
-    {
-        Ok(_) => Ok(true),
-        Err(StoreError::Conflict) => Ok(false),
-        Err(error) => Err(error),
-    }
+    Ok(
+        resume_stored_with(store, run_id, expected_revision, |_| {
+            ReviewStep::ApplyDecision(approved)
+        })
+        .await?
+        .is_some(),
+    )
 }
 
 #[tokio::main(flavor = "current_thread")]
