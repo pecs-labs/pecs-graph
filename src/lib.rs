@@ -616,4 +616,23 @@ mod tests {
         cancel.cancel();
         assert_eq!(task.await.unwrap(), Err(RunError::Cancelled));
     }
+
+    #[tokio::test]
+    async fn timeout_drops_pending_step_without_advancing_checkpoint() {
+        let mut cursor = Checkpoint::new(3_u8);
+        let result = run(
+            &mut cursor,
+            RunLimits::new(4, Duration::from_millis(5)),
+            &CancellationToken::new(),
+            |n| async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok::<_, ()>(Position::Ready(n + 1))
+            },
+            |_| async { Ok::<_, ()>(()) },
+        )
+        .await;
+        assert_eq!(result, Err(RunError::TimedOut));
+        assert_eq!(cursor.state(), Some(&3));
+        assert_eq!(cursor.completed_steps(), 0);
+    }
 }
