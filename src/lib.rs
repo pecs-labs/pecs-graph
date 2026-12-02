@@ -555,3 +555,65 @@ where
         .try_for_each_concurrent(concurrency.get(), job)
         .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn committed_checkpoint_is_the_resume_boundary() {
+        let mut cursor = Checkpoint::new(0_u8);
+        let mut writes = Vec::new();
+        let result = run(
+            &mut cursor,
+            RunLimits::new(2, Duration::from_secs(1)),
+            &CancellationToken::new(),
+            |n| async move { Ok::<_, ()>(Position::Ready(n + 1)) },
+            |checkpoint| {
+                writes.push(checkpoint.clone());
+                async { Ok::<_, ()>(()) }
+            },
+        )
+        .await;
+        assert_eq!(result, Err(RunError::StepLimitReached));
+        assert_eq!(cursor.state(), Some(&2));
+        assert_eq!(cursor.completed_steps(), 2);
+        assert_eq!(writes.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_commit_does_not_advance_cursor() {
+        let mut cursor = Checkpoint::new(4_u8);
+        let result = run(
+            &mut cursor,
+            RunLimits::new(4, Duration::from_secs(1)),
+            &CancellationToken::new(),
+            |n| async move { Ok::<_, ()>(Position::Ready(n + 1)) },
+            |_| async { Err::<(), _>("storage unavailable") },
+        )
+        .await;
+        assert_eq!(result, Err(RunError::Commit("storage unavailable")));
+        assert_eq!(cursor.state(), Some(&4));
+        assert_eq!(cursor.completed_steps(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_drops_pending_step_without_checkpointing() {
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let mut cursor = Checkpoint::new(1_u8);
+        let task = tokio::spawn(async move {
+            run(
+                &mut cursor,
+                RunLimits::new(4, Duration::from_secs(30)),
+                &trigger,
+                |_| async { std::future::pending::<Result<Position<u8>, ()>>().await },
+                |_| async { Ok::<_, ()>(()) },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        assert_eq!(task.await.unwrap(), Err(RunError::Cancelled));
+    }
+}
