@@ -39,3 +39,7 @@ run_stored_dag 采用现有 TaskKey(run_id, batch_id=dag_id, task_id=node_id)。
 模型可生成有限 JSON 节点计划；Rust 反序列化到白名单枚举 payload、校验权限及资源限制，再调用 Dag::new。Graph 不依赖 Agent，不内置工具注册、模型调用、动态重规划、人工审批或 Token 预算。复杂循环仍用状态机，可在一个节点内调用有限修复流程。
 
 教学：[pecs-example](https://github.com/pecs-labs/pecs-example)。本次初始实现需在真实 Rust 工具链执行测试。
+
+## 执行事件
+
+run_dag_with_events / run_stored_dag_with_events 与原 API 共用执行器，观察器接收 NodeStarted、NodeCompleted、NodeReused、NodeFailed、RunFinished。事件只含节点 ID 和安全错误码，不含 payload 或产物。节点开始包含 Store 查询，复用和实际执行成功分别标记；保存成功才放行后继。首错、取消、超时会终止整图，可能存在已开始但没有单独结束事件的节点，前端应根据 RunFinished 将未终结节点标记为中断/未执行，不推断为成功。宿主直接丢弃 future 无法保证终态回调。拓扑可通过 Dag::nodes() 的 id/depends_on 读取；展示给前端时只导出必要字段。

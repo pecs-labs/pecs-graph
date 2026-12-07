@@ -150,6 +150,40 @@ pub enum DagError<E, C = Infallible> {
     Save { node_id: String, error: StoreError<C> },
 }
 
+/// Metadata only; the observer must be quick, nonblocking and must not panic.
+/// NodeStarted means the node was polled (including a stored-result lookup).
+/// On fail-fast interruption some started nodes may have no individual terminal event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DagEvent {
+    NodeStarted { node_id: String },
+    NodeCompleted { node_id: String },
+    NodeReused { node_id: String },
+    NodeFailed { node_id: String },
+    RunFinished { ok: bool, error: Option<&'static str> },
+}
+
+impl<E, C> DagError<E, C> {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Plan(_) => "INVALID_PLAN",
+            Self::Cancelled => "CANCELLED",
+            Self::TimedOut => "TIMED_OUT",
+            Self::Task { .. } => "NODE_FAILED",
+            Self::Load { .. } => "LOAD_FAILED",
+            Self::Save { .. } => "SAVE_FAILED",
+        }
+    }
+}
+
+type Observer<'a> = &'a (dyn Fn(&DagEvent) + Send + Sync);
+
+fn finish<O, E, C>(result: Result<DagOutputs<O>, DagError<E, C>>, observe: Observer<'_>)
+    -> Result<DagOutputs<O>, DagError<E, C>> {
+    observe(&DagEvent::RunFinished { ok: result.is_ok(), error: result.as_ref().err().map(DagError::code) });
+    result
+}
+
 /// Run without external storage. Results exist only for this invocation.
 pub async fn run_dag<'a, P, O, E, F, Fut>(
     dag: &'a Dag<P>,
@@ -161,11 +195,27 @@ where
     F: Fn(DagInput<'a, P, O>) -> Fut,
     Fut: Future<Output = Result<O, E>>,
 {
-    schedule(dag, limits, cancel, |input| {
+    run_dag_with_events(dag, limits, cancel, job, &|_| {}).await
+}
+
+/// Same execution path, with live metadata for logs or UI.
+pub async fn run_dag_with_events<'a, P, O, E, F, Fut>(
+    dag: &'a Dag<P>, limits: DagLimits, cancel: &CancellationToken,
+    job: F, observe: Observer<'_>,
+) -> Result<DagOutputs<O>, DagError<E>>
+where
+    F: Fn(DagInput<'a, P, O>) -> Fut,
+    Fut: Future<Output = Result<O, E>>,
+{
+    let result = schedule(dag, limits, cancel, |input| {
         let node_id = input.id.to_owned();
         let future = job(input);
-        async move { future.await.map_err(|error| DagError::<E, Infallible>::Task { node_id, error }) }
-    }).await
+        async move {
+            future.await.map(|output| (output, false))
+                .map_err(|error| DagError::<E, Infallible>::Task { node_id, error })
+        }
+    }, observe).await;
+    finish(result, observe)
 }
 
 /// Run with per-node results saved through the existing Store API.
@@ -187,17 +237,31 @@ where
     F: Fn(DagInput<'a, P, O>) -> Fut,
     Fut: Future<Output = Result<O, E>>,
 {
+    run_stored_dag_with_events(store, run_id, dag_id, dag, limits, cancel, job, &|_| {}).await
+}
+
+/// Stored execution with explicit cache-hit events.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_stored_dag_with_events<'a, P, O, E, D, F, Fut>(
+    store: &D, run_id: &str, dag_id: &str, dag: &'a Dag<P>,
+    limits: DagLimits, cancel: &CancellationToken, job: F, observe: Observer<'_>,
+) -> Result<DagOutputs<O>, DagError<E, D::Error>>
+where
+    D: Store<TaskKey, O>,
+    F: Fn(DagInput<'a, P, O>) -> Fut,
+    Fut: Future<Output = Result<O, E>>,
+{
     if !valid_id(run_id) || !valid_id(dag_id) {
-        return Err(DagPlanError::InvalidKey.into());
+        return finish(Err(DagPlanError::InvalidKey.into()), observe);
     }
-    schedule(dag, limits, cancel, |input| {
+    let result = schedule(dag, limits, cancel, |input| {
         let key = TaskKey::new(run_id, dag_id, input.id);
         let job = &job;
         async move {
             if let Some(saved) = store.load(&key).await.map_err(|error| DagError::Load {
                 node_id: key.task_id.clone(), error,
             })? {
-                return Ok(saved.value);
+                return Ok((saved.value, true));
             }
             let output = job(input).await.map_err(|error| DagError::Task {
                 node_id: key.task_id.clone(), error,
@@ -205,9 +269,10 @@ where
             store.compare_and_put(&key, None, &output).await.map_err(|error| DagError::Save {
                 node_id: key.task_id, error,
             })?;
-            Ok(output)
+            Ok((output, false))
         }
-    }).await
+    }, observe).await;
+    finish(result, observe)
 }
 
 async fn schedule<'a, P, O, E, C, F, Fut>(
@@ -215,10 +280,11 @@ async fn schedule<'a, P, O, E, C, F, Fut>(
     limits: DagLimits,
     cancel: &CancellationToken,
     job: F,
+    observe: Observer<'_>,
 ) -> Result<DagOutputs<O>, DagError<E, C>>
 where
     F: Fn(DagInput<'a, P, O>) -> Fut,
-    Fut: Future<Output = Result<O, DagError<E, C>>>,
+    Fut: Future<Output = Result<(O, bool), DagError<E, C>>>,
 {
     if dag.nodes.len() > limits.max_nodes || dag.edges > limits.max_edges {
         return Err(DagPlanError::Limit.into());
@@ -261,7 +327,10 @@ where
                 running.push(async move {
                     // A queued future may be polled after an earlier job used its time.
                     let result = match check_interrupted() {
-                        Ok(()) => job(input).await,
+                        Ok(()) => {
+                            observe(&DagEvent::NodeStarted { node_id: input.id.to_owned() });
+                            job(input).await
+                        },
                         Err(err) => Err(err),
                     };
                     (i, result)
@@ -272,7 +341,17 @@ where
             // A stored result may already be acknowledged; it remains reusable.
             check_interrupted()?;
             // A failed node never releases its descendants. Drop all in-flight futures.
-            outputs[i] = Some(Arc::new(result?));
+            let node_id = dag.nodes[i].id.clone();
+            let (output, reused) = match result {
+                Ok(value) => value,
+                Err(err) => {
+                    observe(&DagEvent::NodeFailed { node_id });
+                    return Err(err);
+                }
+            };
+            outputs[i] = Some(Arc::new(output));
+            observe(&if reused { DagEvent::NodeReused { node_id } }
+                else { DagEvent::NodeCompleted { node_id } });
             for &next in &dag.children[i] {
                 remaining[next] -= 1;
                 if remaining[next] == 0 { ready.push_back(next); }

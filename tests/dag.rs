@@ -160,3 +160,25 @@ async fn cancellation_from_ready_node_cannot_release_descendants() {
     }).await;
     assert!(matches!(result, Err(DagError::Cancelled)));
 }
+
+#[tokio::test]
+async fn events_distinguish_saved_results_and_failure() {
+    let l = DagLimits { concurrency: NonZeroUsize::MIN, ..Default::default() };
+    let graph = Dag::new(vec![node("a", &[]), node("b", &["a"])], &l).unwrap();
+    let store = MemoryStore::default();
+    let events = Mutex::new(Vec::new());
+    let observer = |e: &DagEvent| events.lock().unwrap().push(e.clone());
+    let cancel = CancellationToken::new();
+    for fail in [true, false] {
+        let result = run_stored_dag_with_events(&store, "run", "events", &graph, l, &cancel,
+            |input: DagInput<'_, (), u32>| async move {
+                if fail && input.id == "b" { return Err(io::Error::other("fixture")); }
+                Ok(1)
+            }, &observer).await;
+        assert_eq!(result.is_err(), fail);
+    }
+    let events = events.into_inner().unwrap();
+    assert!(events.contains(&DagEvent::NodeFailed { node_id: "b".into() }));
+    assert!(events.contains(&DagEvent::NodeReused { node_id: "a".into() }));
+    assert_eq!(events.last(), Some(&DagEvent::RunFinished { ok: true, error: None }));
+}
