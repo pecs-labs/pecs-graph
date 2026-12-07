@@ -124,3 +124,39 @@ async fn cancellation_during_work_signals_child_token_and_blocks_descendants() {
     assert!(matches!(result, Err(DagError::Cancelled)));
     assert!(captured.lock().unwrap().as_ref().unwrap().is_cancelled());
 }
+
+#[tokio::test]
+async fn ready_node_crossing_deadline_cannot_release_descendants() {
+    let l = DagLimits { timeout: Duration::from_millis(10), concurrency: NonZeroUsize::MIN, ..Default::default() };
+    let dag = Dag::new(vec![node("a", &[]), node("b", &["a"])], &l).unwrap();
+    let entered = AtomicUsize::new(0);
+    let result = run_dag(&dag, l, &CancellationToken::new(), |input: DagInput<'_, (), ()>| {
+        let entered = &entered;
+        async move {
+            assert_eq!(input.id, "a");
+            entered.fetch_add(1, Ordering::SeqCst);
+            // Deliberately block without yielding to the timer. The runtime
+            // cannot preempt this callback, but must reject a late completion.
+            std::thread::sleep(Duration::from_millis(30));
+            Ok::<_, Infallible>(())
+        }
+    }).await;
+    assert!(matches!(result, Err(DagError::TimedOut)));
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancellation_from_ready_node_cannot_release_descendants() {
+    let l = DagLimits { concurrency: NonZeroUsize::MIN, ..Default::default() };
+    let dag = Dag::new(vec![node("a", &[]), node("b", &["a"])], &l).unwrap();
+    let cancel = CancellationToken::new();
+    let result = run_dag(&dag, l, &cancel, |input: DagInput<'_, (), ()>| {
+        let cancel = &cancel;
+        async move {
+            assert_eq!(input.id, "a");
+            cancel.cancel();
+            Ok::<_, Infallible>(())
+        }
+    }).await;
+    assert!(matches!(result, Err(DagError::Cancelled)));
+}

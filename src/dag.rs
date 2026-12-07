@@ -224,6 +224,18 @@ where
         return Err(DagPlanError::Limit.into());
     }
     if limits.timeout.is_zero() { return Err(DagPlanError::InvalidTimeout.into()); }
+    let started = tokio::time::Instant::now();
+    // A ready future can run past the deadline without yielding to the timer.
+    // Match the state-machine API: recheck at scheduling/completion boundaries.
+    let check_interrupted = || {
+        if cancel.is_cancelled() {
+            Err(DagError::<E, C>::Cancelled)
+        } else if started.elapsed() >= limits.timeout {
+            Err(DagError::<E, C>::TimedOut)
+        } else {
+            Ok(())
+        }
+    };
     let child = cancel.child_token();
     let _guard = child.clone().drop_guard();
     let execution = async {
@@ -238,15 +250,27 @@ where
             while running.len() < limits.concurrency.get() {
                 let Some(i) = ready.pop_front() else { break; };
                 tokio::task::consume_budget().await;
+                check_interrupted()?;
                 let node = &dag.nodes[i];
                 let dependencies = dag.parents[i].iter().map(|&p| {
                     (dag.nodes[p].id.clone(), Arc::clone(outputs[p].as_ref().expect("validated dependency completed")))
                 }).collect();
                 let input = DagInput { id: &node.id, payload: &node.payload, dependencies, cancel: child.clone() };
                 let job = &job;
-                running.push(async move { (i, job(input).await) });
+                let check_interrupted = &check_interrupted;
+                running.push(async move {
+                    // A queued future may be polled after an earlier job used its time.
+                    let result = match check_interrupted() {
+                        Ok(()) => job(input).await,
+                        Err(err) => Err(err),
+                    };
+                    (i, result)
+                });
             }
             let Some((i, result)) = running.next().await else { break; };
+            // Never release descendants after cancellation or deadline expiry.
+            // A stored result may already be acknowledged; it remains reusable.
+            check_interrupted()?;
             // A failed node never releases its descendants. Drop all in-flight futures.
             outputs[i] = Some(Arc::new(result?));
             for &next in &dag.children[i] {
@@ -254,6 +278,7 @@ where
                 if remaining[next] == 0 { ready.push_back(next); }
             }
         }
+        check_interrupted()?;
         Ok(dag.nodes.iter().zip(outputs).map(|(node, output)| {
             (node.id.clone(), output.expect("validated DAG completed"))
         }).collect())
