@@ -26,7 +26,7 @@ async fn schedules_ready_child_before_unrelated_slow_root_and_merges_results() {
     let active = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);
     let finished = Mutex::new(Vec::new());
-    let outputs = run_dag(&dag, l, &CancellationToken::new(), |input| {
+    let outputs = run_dag(&dag, l, &CancellationToken::new(), |input: DagInput<'_, (), i64>| {
         let (active, peak, finished) = (&active, &peak, &finished);
         async move {
             let n = active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -55,7 +55,7 @@ async fn retries_only_unsaved_nodes_and_never_runs_blocked_descendants() {
     let store = MemoryStore::default();
     let cancel = CancellationToken::new();
     let executed = Mutex::new(Vec::new());
-    let first = run_stored_dag(&store, "run", "plan-v1", &dag, l, &cancel, |input| {
+    let first = run_stored_dag(&store, "run", "plan-v1", &dag, l, &cancel, |input: DagInput<'_, (), i64>| {
         let executed = &executed;
         async move {
             executed.lock().unwrap().push(input.id);
@@ -66,7 +66,7 @@ async fn retries_only_unsaved_nodes_and_never_runs_blocked_descendants() {
     assert!(matches!(first, Err(DagError::Task { node_id, .. }) if node_id == "b"));
     assert_eq!(*executed.lock().unwrap(), ["a","b"]);
     assert_eq!(store.len().unwrap(), 1);
-    let result = run_stored_dag(&store, "run", "plan-v1", &dag, l, &cancel, |input| {
+    let result = run_stored_dag(&store, "run", "plan-v1", &dag, l, &cancel, |input: DagInput<'_, (), i64>| {
         let executed = &executed;
         async move {
             executed.lock().unwrap().push(input.id);
@@ -97,4 +97,30 @@ async fn timeout_and_cancel_bound_the_whole_dag() {
         Ok::<_, Infallible>(())
     }).await;
     assert!(matches!(result, Err(DagError::Plan(DagPlanError::Limit))));
+}
+
+#[tokio::test]
+async fn cancellation_during_work_signals_child_token_and_blocks_descendants() {
+    let limits = DagLimits::default();
+    let dag = Dag::new(vec![node("a", &[]), node("b", &["a"])], &limits).unwrap();
+    let cancel = CancellationToken::new();
+    let entered = tokio::sync::Notify::new();
+    let captured = Mutex::new(None);
+    let (result, ()) = tokio::join!(
+        run_dag(&dag, limits, &cancel, |input: DagInput<'_, (), ()>| {
+            let (entered, captured) = (&entered, &captured);
+            async move {
+                assert_eq!(input.id, "a");
+                *captured.lock().unwrap() = Some(input.cancel.clone());
+                entered.notify_one();
+                std::future::pending::<Result<(), Infallible>>().await
+            }
+        }),
+        async {
+            entered.notified().await;
+            cancel.cancel();
+        }
+    );
+    assert!(matches!(result, Err(DagError::Cancelled)));
+    assert!(captured.lock().unwrap().as_ref().unwrap().is_cancelled());
 }

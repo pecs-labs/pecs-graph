@@ -164,7 +164,7 @@ where
     schedule(dag, limits, cancel, |input| {
         let node_id = input.id.to_owned();
         let future = job(input);
-        async move { future.await.map_err(|error| DagError::Task { node_id, error }) }
+        async move { future.await.map_err(|error| DagError::<E, Infallible>::Task { node_id, error }) }
     }).await
 }
 
