@@ -395,3 +395,14 @@ pub enum MyError {
 ### 8. 错误类型别名与序列化最佳实践
 - 当步骤无需持久化或 checkpoint 提交永远成功时，使用 `SimpleRunError<E>`（等价于 `RunError<E, Infallible>`）简化函数签名；
 - 步骤枚举推荐派生 `#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]`。如果包含动态原因或字符串，优先使用 `String` 而非 `&'static str`，以确保能够跨进程序列化恢复。
+
+### 9. Agent 与工具注册的接入边界
+
+自然语言工具调用可以直接通过现有执行入口完成，无需在 graph 内部引入模型协议或工具注册表：
+
+- Agent 层负责将工具名称、描述、参数 Schema 和处理函数注册到自己的 Registry，并由宿主提供授权上下文。模型输出仅作为待校验的工具请求，不能直接扩大权限。
+- 短任务使用 `execute_with_limits`：一个 step 可以完成一次模型决策及其独立工具批次；工具结果进入下一轮状态，直接回答时返回 `Step::Complete`。独立工具可以有界并发，有依赖关系的调用应分轮执行。
+- 长任务使用 `run` / `run_stored` 保存下一位置；等待确认使用 `Position::Paused` 和版本化恢复；需要独立复用子任务结果时使用 `run_stored_batch`，保持稳定的任务 ID 和输入。
+- Graph 的步骤数与超时不是模型 token、工具调用次数或成本预算；这些由 Agent/宿主独立限制。持久化结果复用也不能替代外部副作用的幂等保护。
+
+建议先在上层 pecs-agent 中实现可复用的工具注册与动态决策，再依据实际的非 AI 工作流复用需求判断是否提取更通用的 dispatch 接口。保持依赖方向为 Agent → Graph；Graph 不直接依赖 LLM、SQL、HTTP 或 MCP。
