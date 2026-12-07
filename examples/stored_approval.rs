@@ -33,13 +33,11 @@ async fn submit_decision<K, D>(
 where
     D: Store<K, Checkpoint<ReviewStep>>,
 {
-    Ok(
-        resume_stored_with(store, run_id, expected_revision, |_| {
-            ReviewStep::ApplyDecision(approved)
-        })
-        .await?
-        .is_some(),
-    )
+    Ok(resume_stored_with(store, run_id, expected_revision, |_| {
+        ReviewStep::ApplyDecision(approved)
+    })
+    .await?
+    .is_some())
 }
 
 #[tokio::main(flavor = "current_thread")]
