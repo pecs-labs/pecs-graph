@@ -6,6 +6,7 @@ use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 pub use tokio_util::sync::CancellationToken;
 
+pub mod dag;
 mod store;
 pub use store::{
     BatchError, MemoryStore, MemoryStoreError, Store, StoreError, Stored, StoredRunError, TaskKey,

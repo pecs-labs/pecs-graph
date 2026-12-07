@@ -97,3 +97,30 @@ async fn main() {
 - 取消或超时可能发生在写入期间。已确认的提交会推进检查点，即使本次调用返回了取消或超时。写入确认缺失时，先从存储重新加载，再决定如何恢复。
 
 运行 `cargo run -p pecs-graph --example stored_approval` 可以体验带版本检查的[人工审批示例](examples/stored_approval.rs)。运行 `cargo test -p pecs-graph` 可验证执行器。
+
+## DAG：显式依赖调度（可选）
+
+状态机 API 保持不变，适合循环、分支和人工暂停。新增 `dag` 模块适合有限无环任务计划：声明节点和 depends_on，先验证，再按依赖就绪自动调度。没有额外依赖，也不依赖 AI。
+
+```rust
+use pecs_graph::{CancellationToken, dag::{Dag, DagLimits, DagNode, run_dag}};
+use std::convert::Infallible;
+
+# async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+let limits = DagLimits::default();
+let graph = Dag::new(vec![
+    DagNode { id: "sales".into(), depends_on: vec![], payload: 500_i64 },
+    DagNode { id: "cost".into(), depends_on: vec![], payload: 120 },
+    DagNode { id: "profit".into(), depends_on: vec!["sales".into(), "cost".into()], payload: 0 },
+], &limits)?;
+let result = run_dag(&graph, limits, &CancellationToken::new(), |input| async move {
+    Ok::<_, Infallible>(if input.id == "profit" {
+        *input.dependencies["sales"] - *input.dependencies["cost"]
+    } else { *input.payload })
+}).await?;
+assert_eq!(*result["profit"], 380);
+# Ok(())
+# }
+```
+
+详见 [DAG 使用指南](docs/DAG.md)。使用 `run_stored_dag` 可通过现有 Store 按节点保存结果并在相同计划上恢复。没有数据库时用 MemoryStore 即可，但不能跨进程恢复。
